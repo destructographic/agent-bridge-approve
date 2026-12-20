@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-KO1FvnTih3hpzovntpdVRL+HTq+gIV3yxaPNSeozTbI='; style-src 'sha256-sbKrxwPCBFrn9TG0ctutdrKIRmtKLxxdAzuyn8S6Brc='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Agent Bridge approval</title>
+<style>
+body { font: 16px/1.45 system-ui, sans-serif; margin: 0; padding: 16px; background: #fff; color: #111; }
+main { max-width: 40rem; margin: 0 auto; }
+h1 { font-size: 1.25rem; margin: 0 0 12px; }
+h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: #555; margin: 16px 0 4px; }
+pre, textarea { font: 14px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; background: #f3f3f3; border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 0; width: 100%; box-sizing: border-box; }
+.big { font-size: 1.35rem; font-weight: 600; }
+.warn { color: #8a1c00; font-weight: 600; }
+.fp { font: 600 1.2rem ui-monospace, monospace; letter-spacing: .03em; }
+button { font: inherit; font-weight: 600; padding: 12px 18px; margin: 12px 8px 0 0; border-radius: 8px; border: 1px solid #222; background: #111; color: #fff; }
+button.alt { background: #fff; color: #111; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Agent Bridge</h1>
+<p id="msg">Loading…</p>
+<section id="details" hidden></section>
+<button id="go" hidden>Approve with passkey</button>
+<section id="result" hidden>
+<h2 id="fp-label" hidden>Passkey fingerprint: compare with your computer</h2>
+<p id="fp" class="fp" hidden></p>
+<h2 id="out-label">Send this to ChatGPT</h2>
+<textarea id="out" rows="7" readonly></textarea>
+<button id="share">Share</button><button id="copy" class="alt">Copy</button>
+<p id="note"></p>
+</section>
+</main>
+<script>
+"use strict";
+// Agent Bridge approval page. Static, no network requests, no third-party code.
+// #a=<base64url bytes>      approve: shows the daemon's record, signs SHA-256 of those exact bytes
+// #enroll=<base64url json>  enroll: creates the passkey and shows its public key and fingerprint
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const APPROVAL_PREFIX = "agent-bridge-approval:";
+  const ENROLLMENT_PREFIX = "agent-bridge-enrollment:";
+  const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+
+  function b64urlEncode(buffer) {
+    let s = "";
+    for (const b of new Uint8Array(buffer)) s += String.fromCharCode(b);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function b64urlDecode(text) {
+    if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error("the link is damaged");
+    const s = atob(text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4));
+    return Uint8Array.from(s, (c) => c.charCodeAt(0));
+  }
+  // Show every character: invisible and direction-changing ones become <U+XXXX>.
+  function visible(text) {
+    return String(text).replace(INVISIBLE, (c) => "<U+" + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0") + ">");
+  }
+  function say(text, warn) {
+    $("msg").textContent = text;
+    $("msg").className = warn ? "warn" : "";
+  }
+  function field(label, value, big) {
+    const h = document.createElement("h2");
+    h.textContent = label;
+    const p = document.createElement(big === "pre" ? "pre" : "p");
+    p.textContent = visible(value);
+    if (big === true) p.className = "big";
+    $("details").appendChild(h);
+    $("details").appendChild(p);
+  }
+  function describeAction(record) {
+    const args = record.args || {};
+    if (record.op === "keys") return "Press keys: " + (args.keys || []).join(" ");
+    if (record.op === "send") return args.submit === false ? "Type text (no Enter)" : "Type text and press Enter";
+    if (record.op === "interrupt") return "Interrupt the agent" + (args.key ? " (" + args.key + ")" : "");
+    return "Run " + record.op;
+  }
+  async function sha256(bytes) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  }
+  function fingerprint(digest) {
+    const hex = Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+    return hex.match(/.{4}/g).join("-");
+  }
+  function showResult(text) {
+    $("out").value = text;
+    $("result").hidden = false;
+    $("share").hidden = !navigator.share;
+    $("share").onclick = async () => {
+      try { await navigator.share({ text }); } catch (e) { $("note").textContent = "Share cancelled; use Copy."; }
+    };
+    $("copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        $("note").textContent = "Copied. Paste it into ChatGPT.";
+      } catch (e) {
+        $("out").select();
+        $("note").textContent = "Select all and copy the text above.";
+      }
+    };
+  }
+
+  async function approve(rawHash) {
+    const raw = b64urlDecode(rawHash);
+    const record = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+    if (record.v !== 1 || record.kind !== "agent-bridge/approval") throw new Error("this is not an approval request");
+    if (record.origin !== location.origin) throw new Error("this approval is for another site: " + record.origin);
+    $("title").textContent = record.type === "proposal" ? "Approve a proposed action" : "Approve a request";
+    field("Action", describeAction(record), true);
+    field("Session", record.session || "(none)", true);
+    if (record.op === "send") field("Text", (record.args || {}).text || "", "pre");
+    else if (record.op !== "keys") field("Arguments", JSON.stringify(record.args || {}, null, 1), "pre");
+    if (record.reason) field("Why approval is needed", record.reason);
+    if (record.screen) field("The agent's screen now (the action runs only if it still shows this)", record.screen.text, "pre");
+    field("Expires", new Date(record.expires_at).toLocaleString() + "  (" + record.expires_at + ")");
+    field("Request", record.request_id + "  ·  key " + record.key_id);
+    $("details").hidden = false;
+    if (!(Date.parse(record.expires_at) > Date.now())) {
+      say("This request has expired. Nothing to approve.", true);
+      return;
+    }
+    say("Read the action above. Approve only if it is what you want. To refuse, tell ChatGPT to deny it.");
+    const challenge = await sha256(raw);
+    $("go").hidden = false;
+    $("go").onclick = async () => {
+      $("go").hidden = true;
+      try {
+        const cred = await navigator.credentials.get({ publicKey: {
+          challenge, rpId: location.hostname, userVerification: "required", timeout: 120000,
+        } });
+        const r = cred.response;
+        const out = { v: 1, request_id: record.request_id, id: b64urlEncode(cred.rawId),
+          authenticatorData: b64urlEncode(r.authenticatorData),
+          clientDataJSON: b64urlEncode(r.clientDataJSON), signature: b64urlEncode(r.signature) };
+        say("Approved on this phone. Send the text below to ChatGPT; it is valid only for this request.");
+        showResult(APPROVAL_PREFIX + b64urlEncode(new TextEncoder().encode(JSON.stringify(out))));
+      } catch (e) {
+        say("No approval was made: " + e.message, true);
+        $("go").hidden = false;
+      }
+    };
+  }
+
+  async function enroll(rawHash) {
+    const req = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(b64urlDecode(rawHash)));
+    if (req.v !== 1 || req.origin !== location.origin || req.rp_id !== location.hostname) {
+      throw new Error("this enrollment link is for another site");
+    }
+    $("title").textContent = "Enroll a passkey for approvals";
+    say("Create a passkey for Agent Bridge approvals on this phone. You will confirm it with your screen lock (PIN) or biometrics.");
+    $("go").textContent = "Create passkey";
+    $("go").hidden = false;
+    $("go").onclick = async () => {
+      $("go").hidden = true;
+      try {
+        const cred = await navigator.credentials.create({ publicKey: {
+          challenge: b64urlDecode(req.challenge),
+          rp: { id: req.rp_id, name: "Agent Bridge approvals" },
+          user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "agent-bridge-" + req.label,
+                  displayName: "Agent Bridge approver (" + req.label + ")" },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" },
+          attestation: "none", timeout: 120000,
+        } });
+        const r = cred.response;
+        const spki = r.getPublicKey();
+        if (r.getPublicKeyAlgorithm() !== -7 || !spki) throw new Error("the passkey does not use ES256");
+        const out = { v: 1, alg: -7, id: b64urlEncode(cred.rawId), spki: b64urlEncode(spki),
+          authenticatorData: b64urlEncode(r.getAuthenticatorData()),
+          clientDataJSON: b64urlEncode(r.clientDataJSON) };
+        $("fp").textContent = fingerprint(await sha256(spki));
+        $("fp").hidden = false;
+        $("fp-label").hidden = false;
+        $("out-label").textContent = "Enrollment text: give it to `agent-bridge approver finish` on your computer";
+        say("Passkey created. On your computer, check that the fingerprint matches this one before you confirm.");
+        showResult(ENROLLMENT_PREFIX + b64urlEncode(new TextEncoder().encode(JSON.stringify(out))));
+      } catch (e) {
+        say("No passkey was created: " + e.message, true);
+        $("go").hidden = false;
+      }
+    };
+  }
+
+  async function main() {
+    if (window.top !== window.self) { say("This page refuses to run inside a frame.", true); return; }
+    if (!window.isSecureContext || !window.PublicKeyCredential) { say("Passkeys are not available in this browser.", true); return; }
+    const hash = location.hash;
+    history.replaceState(null, "", location.pathname);  // keep the record out of history
+    try {
+      if (hash.startsWith("#a=")) await approve(hash.slice(3));
+      else if (hash.startsWith("#enroll=")) await enroll(hash.slice(8));
+      else say("Open this page from an approval link.");
+    } catch (e) {
+      say("Cannot use this link: " + e.message, true);
+    }
+  }
+  window.__agentBridgeReady = main();
+})();
+</script>
+</body>
+</html>
