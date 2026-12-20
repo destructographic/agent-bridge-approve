@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-KO1FvnTih3hpzovntpdVRL+HTq+gIV3yxaPNSeozTbI='; style-src 'sha256-sbKrxwPCBFrn9TG0ctutdrKIRmtKLxxdAzuyn8S6Brc='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6xoCHJh7h8O2Q4dP23PPm4gy744PYpR0JZ1zIv/uFPg='; style-src 'sha256-sbKrxwPCBFrn9TG0ctutdrKIRmtKLxxdAzuyn8S6Brc='; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Agent Bridge approval</title>
 <style>
@@ -38,12 +38,15 @@ button.alt { background: #fff; color: #111; }
 <script>
 "use strict";
 // Agent Bridge approval page. Static, no network requests, no third-party code.
-// #a=<base64url bytes>      approve: shows the daemon's record, signs SHA-256 of those exact bytes
+// #z=<deflated>.<tag>      approve: inflates the daemon's record (raw DEFLATE, base64url), refuses it
+//                          unless SHA-256 of the bytes starts with <tag>, shows it, signs SHA-256 of those exact bytes
 // #enroll=<base64url json>  enroll: creates the passkey and shows its public key and fingerprint
 (() => {
   const $ = (id) => document.getElementById(id);
   const APPROVAL_PREFIX = "agent-bridge-approval:";
   const ENROLLMENT_PREFIX = "agent-bridge-enrollment:";
+  const MAX_RECORD = 16384;
+  const DAMAGED = "this link was damaged on the way, so nothing can be signed. Ask ChatGPT to send it again, copied exactly.";
   const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
 
   function b64urlEncode(buffer) {
@@ -105,8 +108,41 @@ button.alt { background: #fff; color: #111; }
     };
   }
 
-  async function approve(rawHash) {
-    const raw = b64urlDecode(rawHash);
+  async function inflate(bytes) {
+    const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+    const parts = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_RECORD) { await reader.cancel(); throw new Error("too long"); }
+      parts.push(value);
+    }
+    const out = new Uint8Array(size);
+    let at = 0;
+    for (const part of parts) { out.set(part, at); at += part.length; }
+    return out;
+  }
+  // The record's bytes and SHA-256, or an error before anything is shown or signed.
+  async function unpack(fragment) {
+    if (typeof DecompressionStream !== "function") throw new Error("this browser cannot open approval links; update it");
+    const pieces = fragment.split(".");
+    let raw, tag;
+    try {
+      if (pieces.length !== 2) throw new Error("shape");
+      tag = b64urlDecode(pieces[1]);
+      raw = await inflate(b64urlDecode(pieces[0]));
+    } catch (e) {
+      throw new Error(DAMAGED);
+    }
+    const digest = await sha256(raw);
+    if (tag.length !== 8 || tag.some((b, i) => b !== digest[i])) throw new Error(DAMAGED);
+    return { raw, digest };
+  }
+
+  async function approve(fragment) {
+    const { raw, digest: challenge } = await unpack(fragment);
     const record = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
     if (record.v !== 1 || record.kind !== "agent-bridge/approval") throw new Error("this is not an approval request");
     if (record.origin !== location.origin) throw new Error("this approval is for another site: " + record.origin);
@@ -125,7 +161,6 @@ button.alt { background: #fff; color: #111; }
       return;
     }
     say("Read the action above. Approve only if it is what you want. To refuse, tell ChatGPT to deny it.");
-    const challenge = await sha256(raw);
     $("go").hidden = false;
     $("go").onclick = async () => {
       $("go").hidden = true;
@@ -192,7 +227,7 @@ button.alt { background: #fff; color: #111; }
     const hash = location.hash;
     history.replaceState(null, "", location.pathname);  // keep the record out of history
     try {
-      if (hash.startsWith("#a=")) await approve(hash.slice(3));
+      if (hash.startsWith("#z=")) await approve(hash.slice(3));
       else if (hash.startsWith("#enroll=")) await enroll(hash.slice(8));
       else say("Open this page from an approval link.");
     } catch (e) {
